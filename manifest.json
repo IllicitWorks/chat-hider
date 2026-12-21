@@ -1,0 +1,14 @@
+{
+  "name": "Chat Hider",
+  "description": "Hide the DMs, group DMs and server channels you pick, plus new chats, behind an optional PIN. Long-press a chat, or use /hidechat and /hiddenchats.",
+  "authors": [
+    {
+      "name": "Claude"
+    }
+  ],
+  "main": "index.js",
+  "hash": "6394cb09c1657e8eeecb95f0763aa528915c03b5f06c6d3f1b6a5311171d7f67",
+  "vendetta": {
+    "icon": "EyeSlashIcon"
+  }
+}
