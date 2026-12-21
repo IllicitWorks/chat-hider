@@ -10,7 +10,7 @@
    * as "return <file>", so a comment or blank line above it breaks loading.
    */
 
-  var VERSION = "1.5.1";
+  var VERSION = "1.6";
   var metro = vendetta.metro;
   var common = metro.common;
   var storage = vendetta.plugin.storage;
@@ -1199,7 +1199,10 @@
         var value = Reflect.get(target, name, target);
         if (typeof value !== "function") return value;
         return function () {
-          return withoutHidden(value.apply(target, arguments));
+          var out = value.apply(target, arguments);
+          // A server in a hidden folder must not lead to that folder: Discord
+          // climbs up to it to scroll there, and never stops if it is missing.
+          return isHiddenNode(out) ? undefined : withoutHidden(out);
         };
       },
     });
@@ -1687,6 +1690,54 @@
     };
   }
 
+  // The hidden list as text. The Vencord version of this plugin can read it.
+  // The PIN and the switches are left out.
+  function hiddenListAsText() {
+    var names = {};
+    (attempt("reading folder names", allFolders) || []).forEach(function (folder) {
+      names[String(folder.folderId)] = folderName(folder);
+    });
+    return JSON.stringify(
+      {
+        app: "Chat Hider",
+        format: 1,
+        exported: new Date().toISOString(),
+        chats: markedIds().map(function (id) {
+          var info = describe(id);
+          var entry = { id: id, name: info.name, kind: info.kind };
+          var person = partnerOf(id);
+          if (person) entry.account = person;
+          return entry;
+        }),
+        accounts: Array.from(hiddenUsers).map(function (id) {
+          return { id: id, name: nameOf(id) || "Account " + id };
+        }),
+        folders: Array.from(hiddenFolders).map(function (id) {
+          return { id: id, name: names[id] || "Folder " + id };
+        }),
+      },
+      null,
+      2
+    );
+  }
+
+  function exportList() {
+    if (!markedIds().length && !hiddenUsers.size && !hiddenFolders.size) return toast("Nothing is hidden yet", "EyeIcon");
+    var text = hiddenListAsText();
+    function copy() {
+      attempt("copying the list", function () {
+        common.clipboard.setString(text);
+        toast("Hidden list copied", "CopyIcon");
+      });
+    }
+    var share = attempt("opening the share sheet", function () {
+      return common.ReactNative.Share.share({ message: text });
+    });
+    // Without a share sheet, the clipboard does the job.
+    if (!share || typeof share.then !== "function") return copy();
+    share.then(undefined, copy);
+  }
+
   // What a server bar row is made of: component and property names only.
   function outline(element, depth) {
     var props = element && element.props;
@@ -1962,7 +2013,16 @@
         storage.pin ? h(Row, { label: "Remove PIN", onPress: removePin }) : null
       ),
       folderRows.length ? h(RowGroup, { title: "Hide server folders" }, folderRows) : null,
-      h(RowGroup, { title: "Hidden chats (" + count + ")" }, rows)
+      h(RowGroup, { title: "Hidden chats (" + count + ")" }, rows),
+      h(
+        RowGroup,
+        { title: "Export" },
+        h(Row, {
+          label: "Export hidden list",
+          subLabel: "Share or save your hidden chats, accounts and folders, for example for the Vencord version. It contains their names, but not your PIN.",
+          onPress: exportList,
+        })
+      )
     );
   }
 
