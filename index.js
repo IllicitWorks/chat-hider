@@ -10,7 +10,7 @@
    * as "return <file>", so a comment or blank line above it breaks loading.
    */
 
-  var VERSION = "1.3";
+  var VERSION = "1.4";
   var metro = vendetta.metro;
   var common = metro.common;
   var storage = vendetta.plugin.storage;
@@ -20,8 +20,13 @@
   var newSince = 0; // when "Hide new and reopened chats" was turned on; 0 = off
   var known = new Set(); // DMs that may show up while that switch is on
   var caught = new Set(); // DMs that turned up since, from someone else
+  var closedAt = 0; // when "Hide closed chats and ignored accounts" was tapped
+  var openThen = new Set(); // DMs that were open then, so not on the hide list
+  var hiddenUsers = new Set(); // accounts whose DM is hidden, open or not
+  var partners = {}; // hidden DM id -> account id, for when the DM is closed
   var oldRule = false; // settings from version 1.1 that still need converting
   var revealed = false; // true while hidden chats are temporarily shown
+  var kettuHidden = false; // true while Kettu's pages are out of the settings
   var unlocked = false; // true after the PIN was entered, until you re-hide
   var stores = {};
   var cleanups = [];
@@ -29,7 +34,7 @@
   var bypass = false; // true while the plugin itself reads a full list
   var lastLists = {}; // keeps filtered arrays identical between calls
   var status = {}; // what was found on this Discord version
-  var seen = { dmList: 0, bubbles: 0, channelList: 0, search: 0, menu: 0 }; // how often each hook ran
+  var seen = { dmList: 0, bubbles: 0, channelList: 0, search: 0, suggestions: 0, menu: 0, settingsList: 0, appearance: 0 }; // how often each hook ran
   var viewChannel; // Discord's "can see this channel" permission bit
 
   // ---------------------------------------------------------------- helpers
@@ -84,20 +89,62 @@
   // ------------------------------------------------------ what counts as hidden
 
   // Discord ids contain their creation time, so no lookup is needed.
-  function isAfterSwitch(id) {
-    return Number(id) / 4194304 + 1420070400000 > newSince;
+  function isAfter(id, time) {
+    return Number(id) / 4194304 + 1420070400000 > time;
+  }
+
+  function hasMessageAfter(id, time) {
+    var channel = getChannel(id);
+    if (channel && isAfter(channel.lastMessageId, time)) return true;
+    var reads = stores.readState;
+    return !!reads && typeof reads.lastMessageId === "function" && isAfter(reads.lastMessageId(id), time);
+  }
+
+  // Covered by the "new and reopened" switch: not open when it was turned on.
+  function isUnknown(id) {
+    return !!newSince && !known.has(id);
+  }
+
+  // Covered by the button. Discord does not tell the app which chats are closed,
+  // but an older chat that was not open when you tapped it must have been.
+  function wasClosed(id) {
+    return !!closedAt && !openThen.has(id) && !isAfter(id, closedAt);
   }
 
   // Is this DM new, or was it closed and has come back? A DM that is merely
   // unknown but silent is left alone: Discord may just have loaded it late.
   function isUninvited(id) {
-    if (!newSince || known.has(id)) return false;
-    if (caught.has(id) || isAfterSwitch(id)) return true;
-    if (oldRule) return false;
+    var unknown = isUnknown(id);
+    var closed = wasClosed(id);
+    if (!unknown && !closed) return false;
+    if (caught.has(id) || (unknown && isAfter(id, newSince))) return true;
+    return (unknown && !oldRule && hasMessageAfter(id, newSince)) || (closed && hasMessageAfter(id, closedAt));
+  }
+
+  function peopleIn(channel) {
+    return [].concat((channel && (channel.recipients || channel.rawRecipients)) || []).map(function (person) {
+      return person && typeof person === "object" ? person.id : person;
+    });
+  }
+
+  // The other person in a one-to-one DM.
+  function partnerOf(id) {
     var channel = getChannel(id);
-    if (channel && isAfterSwitch(channel.lastMessageId)) return true;
-    var reads = stores.readState;
-    return !!reads && typeof reads.lastMessageId === "function" && isAfterSwitch(reads.lastMessageId(id));
+    if (!channel) return partners[id];
+    return channel.type === 1 ? peopleIn(channel)[0] : undefined;
+  }
+
+  function isWithHiddenUser(id) {
+    return hiddenUsers.size > 0 && hiddenUsers.has(partnerOf(id));
+  }
+
+  // For ids that are known to be DMs.
+  function isMarkedDm(id) {
+    return hidden.has(id) || isUninvited(id) || isWithHiddenUser(id);
+  }
+
+  function nothingToHide() {
+    return !hidden.size && !newSince && !closedAt && !hiddenUsers.size;
   }
 
   function isDm(channel) {
@@ -106,7 +153,7 @@
 
   // Marked = belongs to the hidden chats, whether or not they are shown now.
   function isMarked(id) {
-    return !!id && (hidden.has(id) || (!!newSince && isDm(getChannel(id)) && isUninvited(id)));
+    return !!id && (hidden.has(id) || (!nothingToHide() && isDm(getChannel(id)) && isMarkedDm(id)));
   }
 
   function isHidden(id) {
@@ -134,7 +181,7 @@
   }
 
   function markedIds() {
-    var fresh = !newSince ? [] : attempt("listing new chats", allDmIds) || [];
+    var fresh = nothingToHide() ? [] : attempt("listing chats", allDmIds) || [];
     return Array.from(
       new Set(
         Array.from(hidden).concat(
@@ -167,7 +214,7 @@
   // Returns the same array while its contents are the same, because Discord
   // re-renders a list whenever it is handed a new array.
   function filterList(slot, list) {
-    if (!Array.isArray(list) || revealed || bypass || (!hidden.size && !newSince)) return list;
+    if (!Array.isArray(list) || revealed || bypass || nothingToHide()) return list;
 
     var changed = false;
     var out = [];
@@ -176,7 +223,7 @@
         var inner = filterList(slot + "." + i, item);
         if (inner !== item) changed = true;
         out.push(inner);
-      } else if (hidden.has(idOf(item)) || isUninvited(idOf(item))) {
+      } else if (isMarkedDm(idOf(item))) {
         changed = true;
       } else {
         out.push(item);
@@ -243,6 +290,16 @@
     });
   }
 
+  // Everyone you hid: accounts, and the other person in each hidden DM.
+  function hiddenPeople() {
+    var people = new Set(hiddenUsers);
+    markedIds().forEach(function (id) {
+      var person = partnerOf(id);
+      if (person) people.add(person);
+    });
+    return people;
+  }
+
   // --------------------------------------------------------- message search
 
   // Discord's servers do the searching, so this drops unwanted messages from
@@ -253,21 +310,42 @@
     return me && me.id ? me : undefined;
   }
 
-  function isAboutMe(message, me) {
-    function isMe(user) {
-      return !!user && user.id === me.id;
+  // Who has to stay out of search right now, by id and by username.
+  function excludedPeople() {
+    var ids = new Set();
+    var names = [];
+    var me = getMe();
+    function exclude(user, id) {
+      ids.add(id);
+      if (user && user.username) names.push(user.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     }
-    if (isMe(message.author) || (message.mentions || []).some(isMe)) return true;
-    if (message.referenced_message && isMe(message.referenced_message.author)) return true;
-    if (!me.username || !message.content) return false;
-    // The username as a word of its own, so "sam" does not match "same".
-    var name = me.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp("(^|[^a-z0-9_.])" + name + "(?![a-z0-9_])", "i").test(message.content);
+    if (storage.hideMySearch && me) exclude(me, me.id);
+    if (storage.hidePeopleSearch && !revealed) {
+      hiddenPeople().forEach(function (id) {
+        if (!me || id !== me.id) exclude(stores.user && stores.user.getUser(id), id);
+      });
+    }
+    return {
+      ids: ids,
+      // A username only counts as a word of its own, so "sam" misses "same".
+      names: names.length ? new RegExp("(^|[^a-z0-9_.])(" + names.join("|") + ")(?![a-z0-9_])", "i") : undefined,
+    };
+  }
+
+  function isAbout(message, people) {
+    function isListed(user) {
+      return !!user && people.ids.has(user.id);
+    }
+    if (isListed(message.author) || (message.mentions || []).some(isListed)) return true;
+    if (message.referenced_message && isListed(message.referenced_message.author)) return true;
+    return !!people.names && !!message.content && people.names.test(message.content);
   }
 
   function isInHiddenChat(message) {
     if (revealed) return false;
     var channel = getChannel(message.channel_id);
+    // Not loaded means a closed DM, so go by who wrote the message.
+    if (!channel && message.author && hiddenUsers.has(message.author.id)) return true;
     return isMarked(message.channel_id) || (!!channel && hidden.has(channel.parent_id));
   }
 
@@ -281,22 +359,21 @@
     return [].concat((query && query[field]) || []).map(String);
   }
 
-  function isOnlyAboutMe(query, me) {
+  function asksOnlyFor(query, people) {
     return ["author_id", "mentions"].some(function (field) {
-      var people = askedFor(query, field);
+      var asked = askedFor(query, field);
       return (
-        people.length > 0 &&
-        people.every(function (id) {
-          return id === me.id;
+        asked.length > 0 &&
+        asked.every(function (id) {
+          return people.ids.has(id);
         })
       );
     });
   }
 
-  function filterResults(results, query) {
+  function filterResults(results, query, people) {
     if (!results || !Array.isArray(results.messages)) return results;
-    var me = storage.hideMySearch ? getMe() : undefined;
-    if (me && isOnlyAboutMe(query, me)) {
+    if (asksOnlyFor(query, people)) {
       return Object.assign({}, results, {
         messages: [],
         channels: [],
@@ -309,7 +386,7 @@
 
     var kept = results.messages.filter(function (group) {
       return ![].concat(group).some(function (message) {
-        return !!message && ((!!me && isAboutMe(message, me)) || isInHiddenChat(message));
+        return !!message && (isAbout(message, people) || isInHiddenChat(message));
       });
     });
     var removed = results.messages.length - kept.length;
@@ -323,7 +400,9 @@
 
   function filterSearch(response, request) {
     var body = response && response.body;
-    if (!body || (!storage.hideMySearch && (revealed || (!hidden.size && !newSince)))) return response;
+    if (!body) return response;
+    var people = excludedPeople();
+    if (!people.ids.size && (revealed || nothingToHide())) return response;
 
     var out;
     if (body.tabs) {
@@ -331,11 +410,11 @@
       var asked = (request.body && request.body.tabs) || {};
       var tabs = {};
       Object.keys(body.tabs).forEach(function (name) {
-        tabs[name] = filterResults(body.tabs[name], asked[name]);
+        tabs[name] = filterResults(body.tabs[name], asked[name], people);
       });
       out = Object.assign({}, body, { tabs: tabs });
     } else {
-      out = filterResults(body, request.query || request.url);
+      out = filterResults(body, request.query || request.url, people);
     }
     return Object.assign({}, response, { body: out });
   }
@@ -360,6 +439,33 @@
       });
     });
     status.search = hooked[0] && hooked[1];
+  }
+
+  // The people and chats Discord suggests while you type a name.
+  function patchSuggestions() {
+    var module =
+      metro.findByProps("queryUsers", "queryGuildUsers", "queryChannelUsers") || metro.findByProps("queryFriends");
+    status.suggestions = false;
+    Object.keys(module || {}).forEach(function (method) {
+      if (!/^query[A-Z]/.test(method)) return;
+      var hooked = patchAfter(module, method, function (args, ret) {
+        if (!Array.isArray(ret) || !ret.length) return ret;
+        seen.suggestions++;
+        return (
+          attempt("filtering suggestions", function () {
+            var people = excludedPeople();
+            var kept = ret.filter(function (item) {
+              var record = item && (item.record || item.user);
+              if (!record || !record.id) return true;
+              if (people.ids.has(record.id)) return false;
+              return !(isHidden(record.id) || isHidden(record.parent_id));
+            });
+            return kept.length === ret.length ? ret : kept;
+          }) || ret
+        );
+      });
+      if (hooked) status.suggestions = true;
+    });
   }
 
   // ---------------------------------------------------------- hide / unhide
@@ -395,6 +501,22 @@
   function save() {
     storage.hidden = Array.from(hidden);
     storage[oldRule ? "allowed" : "known"] = Array.from(known);
+    storage.openThen = Array.from(openThen);
+    storage.hiddenUsers = Array.from(hiddenUsers);
+    var kept = {};
+    hidden.forEach(function (id) {
+      var person = partnerOf(id);
+      if (person) kept[id] = person;
+    });
+    partners = kept;
+    storage.partners = Object.assign({}, kept);
+  }
+
+  // From now on neither the switch nor the button hides this DM.
+  function welcome(id) {
+    caught.delete(id);
+    if (newSince) known.add(id);
+    if (wasClosed(id)) openThen.add(id);
   }
 
   function setHidden(id, hide) {
@@ -403,8 +525,8 @@
       hidden.add(id);
     } else {
       hidden.delete(id);
-      caught.delete(id);
-      if (newSince) known.add(id);
+      welcome(id);
+      hiddenUsers.delete(partnerOf(id));
     }
     save();
     refresh([id]);
@@ -447,11 +569,68 @@
       });
       newSince = 0;
       known.clear();
+      caught.clear();
     }
-    caught.clear();
     storage.newSince = newSince;
     save();
     refresh([]);
+  }
+
+  // ------------------------------------- closed chats and ignored accounts
+
+  function ignoredIds() {
+    var relations = stores.relationship;
+    if (!relations) return undefined;
+    if (typeof relations.getIgnoredIDs === "function") return Array.from(relations.getIgnoredIDs());
+    if (typeof relations.isIgnored !== "function" || !stores.user || !stores.user.getUsers) return undefined;
+    return Object.keys(stores.user.getUsers()).filter(function (id) {
+      return relations.isIgnored(id);
+    });
+  }
+
+  function hideClosedAndIgnored() {
+    // Chats that already came back would count as open, so pin them down first.
+    markedIds().forEach(function (id) {
+      hidden.add(id);
+    });
+    closedAt = Date.now();
+    openThen = new Set(allDmIds());
+    storage.closedAt = closedAt;
+
+    var ignored = attempt("reading ignored accounts", ignoredIds);
+    var before = hiddenUsers.size;
+    (ignored || []).forEach(function (id) {
+      hiddenUsers.add(id);
+    });
+    var added = hiddenUsers.size - before;
+    save();
+    refresh([]);
+    if (!ignored) return toast("Closed chats hidden. Ignored accounts could not be read", "EyeSlashIcon");
+    toast("Closed chats hidden, plus " + added + (added === 1 ? " ignored account" : " ignored accounts"), "EyeSlashIcon");
+  }
+
+  // Chats that already tried to come back stay in the list.
+  function allowClosed() {
+    allDmIds()
+      .filter(function (id) {
+        return wasClosed(id) && isUninvited(id);
+      })
+      .forEach(function (id) {
+        hidden.add(id);
+      });
+    closedAt = 0;
+    openThen.clear();
+    storage.closedAt = 0;
+    save();
+    refresh([]);
+    toast("Closed chats can come back now", "EyeIcon");
+  }
+
+  function unhideUser(id) {
+    hiddenUsers.delete(id);
+    save();
+    refresh([]);
+    toast("Account is visible again", "EyeIcon");
   }
 
   // Version 1.1 only knew new chats, not which ones were open. Keep hiding what
@@ -471,13 +650,7 @@
     var arrived = {}; // chats that just turned up, and when
 
     function keyOf(people) {
-      return []
-        .concat(people || [])
-        .map(function (person) {
-          return person && typeof person === "object" ? person.id : person;
-        })
-        .sort()
-        .join();
+      return peopleIn({ recipients: people }).sort().join();
     }
 
     var actions = metro.findByProps("openPrivateChannel");
@@ -498,8 +671,7 @@
     );
 
     function letIn(id) {
-      caught.delete(id);
-      known.add(id);
+      welcome(id);
       save();
       refresh([]);
     }
@@ -519,8 +691,8 @@
     // Sent for a brand-new DM and for a closed one that comes back.
     listen("CHANNEL_CREATE", function (event) {
       var channel = event.channel;
-      if (!newSince || !isDm(channel) || known.has(channel.id)) return;
-      var key = keyOf(channel.recipients || channel.rawRecipients);
+      if (!isDm(channel) || !(isUnknown(channel.id) || wasClosed(channel.id))) return;
+      var key = keyOf(peopleIn(channel));
       var mine = Date.now() - (started[key] || 0) < 60000;
       delete started[key];
       if (stores.selected && stores.selected.getChannelId() === channel.id) mine = true;
@@ -750,6 +922,144 @@
     });
   }
 
+  // ------------------------------------------- Kettu's place in the settings
+
+  // Re-renders a component whenever something in this plugin changes.
+  function useUpdates() {
+    var React = common.React;
+    var update = React.useReducer(function (n) {
+      return n + 1;
+    }, 0)[1];
+    React.useEffect(function () {
+      listeners.add(update);
+      return function () {
+        listeners.delete(update);
+      };
+    }, []);
+    return update;
+  }
+
+  function setKettuHidden(hide) {
+    // Never hide it without a working way back.
+    if (hide && !(status.appearance && status.settingsList)) {
+      return toast("Hiding Kettu is not possible on this Discord version", "LockIcon");
+    }
+    kettuHidden = hide;
+    storage.hideKettu = hide;
+    notify();
+    toast(hide ? "Kettu hidden. Bring it back in Appearance" : "Kettu is back. Reopen Settings to see it", hide ? "EyeSlashIcon" : "EyeIcon");
+  }
+
+  function showKettu() {
+    requirePin(function () {
+      setKettuHidden(false);
+    });
+  }
+
+  function patchSettingsList() {
+    var ui = typeof window !== "undefined" && window.bunny && window.bunny.ui;
+    var sections = ui && ui.settings && ui.settings.registeredSections;
+    status.settingsList = false;
+    if (!sections) return;
+
+    // Kettu asks each of its rows whether it should show. Answer for it.
+    function guardRows() {
+      Object.keys(sections).forEach(function (name) {
+        sections[name].forEach(function (row) {
+          var original = row.usePredicate;
+          if (original && original.isChatHider) return;
+          function usePredicate() {
+            var visible = original ? original() : true;
+            return visible && !kettuHidden;
+          }
+          usePredicate.isChatHider = true;
+          row.usePredicate = usePredicate;
+          cleanups.push(function () {
+            if (row.usePredicate === usePredicate) row.usePredicate = original;
+          });
+        });
+      });
+    }
+    guardRows();
+
+    // Kettu adds its sections right after Discord builds the list. This runs
+    // after Kettu, and takes the headings out again.
+    status.settingsList = patchAfter(metro.findByProps("createList"), "createList", function (args, ret) {
+      attempt("cleaning the settings list", function () {
+        seen.settingsList++;
+        guardRows();
+        var list = args[0] && args[0].sections;
+        if (!kettuHidden || !Array.isArray(list)) return;
+        for (var i = list.length - 1; i >= 0; i--) {
+          var name = list[i] && list[i].label;
+          if (typeof name === "string" && list[i].title === name && sections[name]) list.splice(i, 1);
+        }
+      });
+      return ret;
+    });
+  }
+
+  function KettuSwitch() {
+    var h = common.React.createElement;
+    var SwitchRow = component("TableSwitchRow");
+    var RowGroup = component("TableRowGroup");
+    useUpdates();
+    common.React.useEffect(function () {
+      seen.appearance++;
+      if (!storage.appearanceSeen) storage.appearanceSeen = true;
+    }, []);
+    if (!SwitchRow || !RowGroup) return null;
+    return h(
+      common.ReactNative.View,
+      { style: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 36 } },
+      h(
+        RowGroup,
+        null,
+        h(SwitchRow, {
+          label: "Show Kettu in settings",
+          subLabel: "Its plugins, themes, fonts and other pages.",
+          value: !kettuHidden,
+          onValueChange: function (show) {
+            if (show) showKettu();
+            else setKettuHidden(true);
+          },
+        })
+      )
+    );
+  }
+
+  // Discord's Appearance page, wherever this version keeps it.
+  function findAppearance() {
+    var constants = metro.findByProps("SETTING_RENDERER_CONFIG");
+    var config = constants && constants.SETTING_RENDERER_CONFIG;
+    if (!config) return undefined;
+    function isPage(entry) {
+      return !!entry && entry.type === "route" && !!entry.screen && typeof entry.screen.getComponent === "function";
+    }
+    if (isPage(config.APPEARANCE)) return config.APPEARANCE;
+    var key = Object.keys(config).find(function (name) {
+      return isPage(config[name]) && /appearance/i.test(name + " " + config[name].screen.route);
+    });
+    return config[key];
+  }
+
+  function patchAppearance() {
+    var entry = findAppearance();
+    var pages = new WeakMap(); // one wrapper per page, so React keeps it mounted
+    status.appearance =
+      !!entry &&
+      patchAfter(entry.screen, "getComponent", function (args, Page) {
+        if (!Page || (typeof Page !== "function" && typeof Page !== "object")) return Page;
+        if (!pages.has(Page)) {
+          pages.set(Page, function AppearanceWithKettu(props) {
+            var h = common.React.createElement;
+            return h(common.ReactNative.View, { style: { flex: 1 } }, h(Page, props), h(KettuSwitch));
+          });
+        }
+        return pages.get(Page);
+      });
+  }
+
   // --------------------------------------------------------- slash commands
 
   function addCommands() {
@@ -787,6 +1097,11 @@
         setHideNew(false);
         toast("New and reopened chats will show up again", "EyeIcon");
       });
+    });
+
+    register("showkettu", "Bring Kettu back into Settings after hiding it", function () {
+      if (kettuHidden) showKettu();
+      else toast("Kettu is already in Settings", "EyeIcon");
     });
 
     register("hiddenchats", "Show or re-hide all your hidden chats", function () {
@@ -891,24 +1206,28 @@
 
   // ---------------------------------------------------------- settings page
 
+  function nameOf(userId) {
+    var user = stores.user && stores.user.getUser(userId);
+    return user && (user.globalName || user.username);
+  }
+
   function describe(id) {
     var channel = getChannel(id);
-    if (!channel) return { name: "Chat " + id, kind: "Not loaded yet" };
+    if (!channel) {
+      var partner = partners[id];
+      if (!partner) return { name: "Chat " + id, kind: "Not loaded yet" };
+      return { name: nameOf(partner) || "Account " + partner, kind: "Closed direct message" };
+    }
 
-    var origin = hidden.has(id) || !isUninvited(id) ? "" : isAfterSwitch(id) ? "New " : "Reopened ";
+    var origin = "";
+    if (!hidden.has(id) && isUninvited(id)) origin = newSince && isAfter(id, newSince) ? "New " : "Reopened ";
 
     if (channel.guild_id) {
       var guild = stores.guild && stores.guild.getGuild(channel.guild_id);
       return { name: channel.name || id, kind: guild ? guild.name : "Server channel" };
     }
 
-    var people = (channel.recipients || [])
-      .map(function (userId) {
-        var user = stores.user && stores.user.getUser(userId);
-        return user && (user.globalName || user.username);
-      })
-      .filter(Boolean)
-      .join(", ");
+    var people = peopleIn(channel).map(nameOf).filter(Boolean).join(", ");
     return {
       name: channel.name || people || "Chat " + id,
       kind: origin + (channel.type === 3 ? "Group DM" : origin ? "direct message" : "Direct message"),
@@ -929,13 +1248,9 @@
     var Row = component("TableRow");
     var ScrollView = common.ReactNative.ScrollView;
 
-    var update = React.useReducer(function (n) {
-      return n + 1;
-    }, 0)[1];
+    var update = useUpdates();
     React.useEffect(function () {
-      listeners.add(update);
       return function () {
-        listeners.delete(update);
         // Leaving this page locks it again, unless the chats are shown anyway.
         if (!revealed) unlocked = false;
       };
@@ -948,8 +1263,11 @@
       h(Row, { label: "Unread DM bubbles", subLabel: statusText(status.bubbles, seen.bubbles) }),
       h(Row, { label: "Server channel list", subLabel: statusText(status.channelList, seen.channelList) }),
       h(Row, { label: "Message search", subLabel: statusText(status.search, seen.search) }),
+      h(Row, { label: "Search suggestions", subLabel: statusText(status.suggestions, seen.suggestions) }),
       h(Row, { label: "Long-press menu", subLabel: statusText(status.menu, seen.menu) }),
       h(Row, { label: "Slash commands", subLabel: statusText(status.commands, true) }),
+      h(Row, { label: "Hiding Kettu", subLabel: statusText(status.settingsList, seen.settingsList) }),
+      h(Row, { label: "Appearance switch", subLabel: statusText(status.appearance, storage.appearanceSeen) }),
       h(Row, { label: "PIN box", subLabel: statusText(pinParts(), true) }),
       h(Row, { label: "Plugin version", subLabel: VERSION })
     );
@@ -993,7 +1311,27 @@
         },
       });
     });
-    if (!rows.length) {
+    // Hidden accounts without an open DM have no chat to list, so list the account.
+    var listed = {};
+    ids.forEach(function (id) {
+      var person = partnerOf(id);
+      if (person) listed[person] = true;
+    });
+    hiddenUsers.forEach(function (userId) {
+      if (listed[userId]) return;
+      rows.push(
+        h(Row, {
+          key: "user-" + userId,
+          label: nameOf(userId) || "Account " + userId,
+          subLabel: "Hidden account \u2022 tap to unhide",
+          onPress: function () {
+            unhideUser(userId);
+          },
+        })
+      );
+    });
+    var count = rows.length;
+    if (!count) {
       rows = h(Row, {
         label: "Nothing hidden yet",
         subLabel: "Long-press a chat and choose Hide Chat, or send /hidechat inside it.",
@@ -1031,6 +1369,24 @@
       ),
       h(
         RowGroup,
+        { title: "Closed chats and ignored accounts" },
+        h(Row, {
+          label: closedAt ? "Hide them again" : "Hide them all",
+          subLabel: closedAt
+            ? "Done. Tap again to add chats you have closed or accounts you have ignored since."
+            : "Adds every DM you have closed and every account you ignore to the hide list, so they stay away if they message you.",
+          onPress: hideClosedAndIgnored,
+        }),
+        closedAt
+          ? h(Row, {
+              label: "Let closed chats come back",
+              subLabel: "Hidden accounts stay in the list below.",
+              onPress: allowClosed,
+            })
+          : null
+      ),
+      h(
+        RowGroup,
         { title: "Search" },
         h(SwitchRow, {
           label: "Hide me from message search",
@@ -1040,6 +1396,28 @@
             storage.hideMySearch = value;
             update();
           },
+        }),
+        h(SwitchRow, {
+          label: "Hide hidden people from search",
+          subLabel: "Does the same for everyone in your hidden DMs and hidden accounts, in servers too, and drops them from name suggestions.",
+          value: !!storage.hidePeopleSearch,
+          onValueChange: function (value) {
+            storage.hidePeopleSearch = value;
+            update();
+          },
+        })
+      ),
+      h(
+        RowGroup,
+        { title: "Kettu" },
+        h(SwitchRow, {
+          label: "Hide Kettu from settings",
+          subLabel: storage.appearanceSeen
+            ? "To undo it, go to Settings > Appearance, or send /showkettu in any chat."
+            : "First open Settings > Appearance and check that Show Kettu in settings is at the bottom. That is how you bring Kettu back.",
+          value: kettuHidden,
+          disabled: !storage.appearanceSeen && !kettuHidden,
+          onValueChange: setKettuHidden,
         })
       ),
       h(
@@ -1054,7 +1432,7 @@
         }),
         storage.pin ? h(Row, { label: "Remove PIN", onPress: removePin }) : null
       ),
-      h(RowGroup, { title: "Hidden chats (" + ids.length + ")" }, rows)
+      h(RowGroup, { title: "Hidden chats (" + count + ")" }, rows)
     );
   }
 
@@ -1063,6 +1441,10 @@
   function onLoad() {
     hidden = new Set(Array.isArray(storage.hidden) ? Array.from(storage.hidden) : []);
     newSince = storage.newSince || 0;
+    closedAt = storage.closedAt || 0;
+    openThen = new Set(Array.isArray(storage.openThen) ? Array.from(storage.openThen) : []);
+    hiddenUsers = new Set(Array.isArray(storage.hiddenUsers) ? Array.from(storage.hiddenUsers) : []);
+    partners = Object.assign({}, storage.partners);
     oldRule = !!newSince && !Array.isArray(storage.known);
     var saved = oldRule ? storage.allowed : storage.known;
     known = new Set(Array.isArray(saved) ? Array.from(saved) : []);
@@ -1080,6 +1462,7 @@
       selected: findStore("SelectedChannelStore"),
       guild: findStore("GuildStore"),
       user: findStore("UserStore"),
+      relationship: findStore("RelationshipStore"),
     };
     viewChannel = attempt("reading permissions", function () {
       return common.constants.Permissions.VIEW_CHANNEL;
@@ -1090,10 +1473,16 @@
     attempt("channel list", patchChannelList);
     attempt("badges", patchBadges);
     attempt("message search", patchSearch);
+    attempt("search suggestions", patchSuggestions);
     attempt("new chats", watchChats);
     attempt("converting old settings", upgrade);
     attempt("commands", addCommands);
     attempt("long-press menu", patchMenu);
+
+    attempt("settings list", patchSettingsList);
+    attempt("Appearance page", patchAppearance);
+    // If an update broke the way back, Kettu stays visible.
+    kettuHidden = !!storage.hideKettu && !!status.appearance && !!status.settingsList;
 
     attempt("background watcher", function () {
       var subscription = common.ReactNative.AppState.addEventListener("change", function (state) {
@@ -1116,6 +1505,7 @@
   }
 
   function onUnload() {
+    kettuHidden = false;
     cleanups.forEach(function (undo) {
       attempt("cleanup", undo);
     });

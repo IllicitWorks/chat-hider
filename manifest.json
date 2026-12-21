@@ -1,13 +1,13 @@
 {
   "name": "Chat Hider",
-  "description": "Hide the DMs, group DMs and server channels you pick, new and reopened chats, and yourself in message search, behind an optional PIN. Long-press a chat, or use /hidechat, /hiddenchats and /hidenewchats.",
+  "description": "Hide chats, new and reopened DMs, ignored accounts, yourself and hidden people in search, and Kettu's own settings, behind an optional PIN. Commands: /hidechat, /hiddenchats, /hidenewchats, /showkettu.",
   "authors": [
     {
       "name": "Claude"
     }
   ],
   "main": "index.js",
-  "hash": "d1ce1cd7c76178f3a27cbdd84e7b129df52d8a04159208d225f600daeb9440bc",
+  "hash": "c229258bbc919ba1acba315ecda266c9bdd4abe713064b8ad1a0ae6563e0c14d",
   "vendetta": {
     "icon": "EyeSlashIcon"
   }
