@@ -10,7 +10,7 @@
    * as "return <file>", so a comment or blank line above it breaks loading.
    */
 
-  var VERSION = "1.5";
+  var VERSION = "1.5.1";
   var metro = vendetta.metro;
   var common = metro.common;
   var storage = vendetta.plugin.storage;
@@ -35,7 +35,7 @@
   var bypass = false; // true while the plugin itself reads a full list
   var lastLists = {}; // keeps filtered arrays identical between calls
   var status = {}; // what was found on this Discord version
-  var seen = { dmList: 0, bubbles: 0, channelList: 0, search: 0, suggestions: 0, menu: 0, settingsList: 0, appearance: 0, serverBar: 0, folderMenu: 0 }; // how often each hook ran
+  var seen = { dmList: 0, bubbles: 0, channelList: 0, search: 0, suggestions: 0, menu: 0, settingsList: 0, appearance: 0, serverBar: 0, folderMenu: 0, folderData: 0, rowsHidden: 0 }; // how often each hook ran
   var viewChannel; // Discord's "can see this channel" permission bit
 
   // ---------------------------------------------------------------- helpers
@@ -1096,10 +1096,17 @@
 
   // --------------------------------------------------------- server folders
 
-  // Only the drawing of the server bar changes. Discord's own folder data is
-  // left alone, because Discord could sync a changed copy to your account.
+  // Two layers. First, the lists Discord reads to show your servers leave out
+  // hidden folders. Second, a row that still turns up in the server bar is
+  // collapsed. What Discord saves to your account is never changed: the lists
+  // it saves from (getGuildFolders, getCompatibleGuildFolders) stay complete,
+  // and so do all others while you rearrange servers.
 
   var bar = {}; // the server bar's list, as it was last drawn
+  var folderRevision = 0; // goes up whenever the shown folders change
+  var completeUntil = 0; // until then every list is complete
+  var keptNodes = new WeakMap(); // keeps shortened lists identical between calls
+  var shownTree; // the last shortened tree
 
   function allFolders() {
     var store = stores.sortedGuild;
@@ -1135,6 +1142,116 @@
     return servers;
   }
 
+  function isHiddenNode(node) {
+    if (!node || typeof node !== "object") return false;
+    if (node.type === "folder" && isHiddenFolder(node.id)) return true;
+    return isHiddenFolder(node.folderId) || isHiddenFolder(node.parentId);
+  }
+
+  function showsEverything() {
+    return bypass || revealed || !hiddenFolders.size || Date.now() < completeUntil;
+  }
+
+  function withoutHidden(list) {
+    if (!Array.isArray(list)) return list;
+    var changed = false;
+    var out = [];
+    list.forEach(function (item) {
+      if (isHiddenNode(item)) {
+        changed = true;
+        return;
+      }
+      var inner = Array.isArray(item) ? withoutHidden(item) : item;
+      if (inner !== item) changed = true;
+      if (inner !== item && !inner.length) return;
+      out.push(inner);
+    });
+    if (!changed) return list;
+    var before = keptNodes.get(list);
+    if (before && sameItems(before, out)) return before;
+    keptNodes.set(list, out);
+    return out;
+  }
+
+  // The same tree, minus hidden folders. A stand-in rather than a copy, so
+  // everything else about it keeps working on the real one.
+  function treeWithoutHidden(tree) {
+    if (!tree || !tree.root) return tree;
+    var kept = withoutHidden(tree.root.children);
+    if (kept === tree.root.children) return tree;
+    var last = shownTree;
+    if (
+      last &&
+      last.tree === tree &&
+      last.kept === kept &&
+      last.version === tree.version &&
+      last.revision === folderRevision
+    ) {
+      return last.view;
+    }
+    var root = Object.assign(Object.create(Object.getPrototypeOf(tree.root)), tree.root, { children: kept });
+    // A version of its own, because Discord redraws when the version changes.
+    var version = typeof tree.version === "number" ? tree.version + ((folderRevision % 900) + 1) / 1000 : tree.version;
+    var view = new Proxy(tree, {
+      get: function (target, name) {
+        if (name === "root") return root;
+        if (name === "version") return version;
+        var value = Reflect.get(target, name, target);
+        if (typeof value !== "function") return value;
+        return function () {
+          return withoutHidden(value.apply(target, arguments));
+        };
+      },
+    });
+    shownTree = { tree: tree, kept: kept, version: tree.version, revision: folderRevision, view: view };
+    return view;
+  }
+
+  function patchFolderData() {
+    var store = stores.sortedGuild;
+    function hook(method, change) {
+      return patchAfter(store, method, function (args, ret) {
+        if (showsEverything()) return ret;
+        return (
+          attempt("leaving out folders", function () {
+            var out = change(ret);
+            if (out !== ret) seen.folderData++;
+            return out;
+          }) || ret
+        );
+      });
+    }
+    status.folderData = hook("getGuildsTree", treeWithoutHidden);
+    hook("getFastListGuildFolders", withoutHidden);
+    hook("getFlattenedGuildFolderList", withoutHidden);
+    if (!status.folderData) return;
+
+    // Moving servers or editing folders makes Discord save the arrangement right
+    // after one of these, so give it complete lists until that is done.
+    var timer;
+    function pause() {
+      if (!hiddenFolders.size) return;
+      completeUntil = Date.now() + 1500;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(function () {
+        completeUntil = 0;
+        refreshBar();
+      }, 1500);
+    }
+    ["GUILD_MOVE_BY_ID", "GUILD_FOLDER_CREATE_LOCAL", "GUILD_FOLDER_EDIT_LOCAL", "GUILD_FOLDER_DELETE_LOCAL"].forEach(
+      function (type) {
+        common.FluxDispatcher.subscribe(type, pause);
+        cleanups.push(function () {
+          common.FluxDispatcher.unsubscribe(type, pause);
+        });
+      }
+    );
+    cleanups.push(function () {
+      if (timer !== undefined) clearTimeout(timer);
+      completeUntil = 0;
+    });
+  }
+
   // The server or folder a row stands for, read from what the row is given.
   function nodeIn(element, depth) {
     var props = element && element.props;
@@ -1154,13 +1271,24 @@
     return undefined;
   }
 
+  function allNodes() {
+    var store = stores.sortedGuild;
+    bypass = true;
+    try {
+      var tree = store && store.getGuildsTree && store.getGuildsTree();
+      return (tree && tree.root && tree.root.children) || [];
+    } finally {
+      bypass = false;
+    }
+  }
+
   // If the row does not say, go by its position: the section with one row per
   // top-level server or folder is in the same order as Discord's own list.
   function nodeAt(section, item) {
-    var store = stores.sortedGuild;
-    var tree = store && store.getGuildsTree && store.getGuildsTree();
-    var nodes = (tree && tree.root && tree.root.children) || [];
+    var nodes = allNodes();
     var sections = bar.sections || [];
+    // Already without them? Then positions belong to the shortened list.
+    if (sections.indexOf(withoutHidden(nodes).length, 1) !== -1) return undefined;
     if (!nodes.length || section < 1 || sections.lastIndexOf(nodes.length) !== section) return undefined;
     return nodes[item];
   }
@@ -1168,8 +1296,7 @@
   function isHiddenRow(element, section, item) {
     if (revealed || !hiddenFolders.size || typeof item !== "number") return false;
     var node = nodeIn(element, 0) || nodeAt(section, item);
-    if (!node) return false;
-    return (node.type === "folder" && isHiddenFolder(node.id)) || isHiddenFolder(node.parentId);
+    return isHiddenNode(node);
   }
 
   // One wrapper per original function, so the list is not rebuilt for nothing.
@@ -1193,6 +1320,7 @@
           return isHiddenRow(element, section, item);
         });
         if (!hide) return element;
+        seen.rowsHidden++;
         return common.React.createElement(common.ReactNative.View, { key: element.key });
       };
       drawers.set(draw, drawRow);
@@ -1220,6 +1348,10 @@
   }
 
   function refreshBar() {
+    folderRevision++;
+    attempt("refreshing the server list", function () {
+      if (stores.sortedGuild) stores.sortedGuild.emitChange();
+    });
     attempt("redrawing the server bar", function () {
       var list = (bar.ref && bar.ref.current) || bar.instance;
       var redraw = list && (list.forceUpdate || list.computeBlocks);
@@ -1233,14 +1365,7 @@
     if (hide) hiddenFolders.add(String(id));
     else hiddenFolders.delete(String(id));
     storage.hiddenFolders = Array.from(hiddenFolders);
-    if ((bar.ref && bar.ref.current) || bar.instance) refreshBar();
-    else {
-      // Not drawn since this plugin started: folding and unfolding redraws it.
-      attempt("redrawing the server bar", function () {
-        common.FluxDispatcher.dispatch({ type: "TOGGLE_GUILD_FOLDER_EXPAND", folderId: id });
-        common.FluxDispatcher.dispatch({ type: "TOGGLE_GUILD_FOLDER_EXPAND", folderId: id });
-      });
-    }
+    refreshBar();
     notify();
     if (hide && revealed) toast("Folder will hide when you turn off Show hidden chats", "EyeSlashIcon");
     else if (hide) toast("Folder hidden. Use /hiddenchats to see it", "EyeSlashIcon");
@@ -1248,7 +1373,7 @@
   }
 
   function addFolderItem(folderId, items) {
-    if (!Array.isArray(items) || folderId === undefined || folderId === null || !status.serverBar) return items;
+    if (!Array.isArray(items) || folderId === undefined || folderId === null || !(status.folderData || status.serverBar)) return items;
     var isOn = hiddenFolders.has(String(folderId));
     function labelOf(item) {
       return String((item && (item.label || item.title)) || "");
@@ -1370,6 +1495,7 @@
 
     status.serverBar = false;
     status.folderMenu = false;
+    attempt("folder lists", patchFolderData);
     cleanups.push(function () {
       if (timer !== undefined) clearTimeout(timer);
     });
@@ -1561,6 +1687,60 @@
     };
   }
 
+  // What a server bar row is made of: component and property names only.
+  function outline(element, depth) {
+    var props = element && element.props;
+    if (!props || depth > 3) return typeof element;
+    var type = element.type || {};
+    var name = type.displayName || type.name || (type.type && type.type.name) || (type.render && type.render.name) || "?";
+    var parts = Object.keys(props).map(function (key) {
+      var value = props[key];
+      if (key === "children") {
+        return "children=[" + [].concat(value).slice(0, 4).map(function (child) {
+          return outline(child, depth + 1);
+        }).join(", ") + "]";
+      }
+      if (value && typeof value === "object" && (value.type === "folder" || value.type === "guild")) return key + "=" + value.type;
+      return key + ":" + (Array.isArray(value) ? "array" : value === null ? "null" : typeof value);
+    });
+    return name + "{" + parts.join(" ") + "}";
+  }
+
+  function details() {
+    var lines = ["Chat Hider " + VERSION];
+    attempt("reading versions", function () {
+      var info = vendetta.debug.getDebugInfo();
+      lines.push("Discord " + info.discord.version + " (" + info.discord.build + "), Kettu " + info.vendetta.version);
+      lines.push(info.os.name + " " + info.os.version);
+    });
+    lines.push("found " + JSON.stringify(status));
+    lines.push("used " + JSON.stringify(seen));
+    lines.push("folders: " + allFolders().length + ", hidden " + hiddenFolders.size + ", showing hidden: " + revealed);
+    attempt("describing the server bar", function () {
+      lines.push("top level: " + allNodes().length + ", without hidden: " + withoutHidden(allNodes()).length);
+      lines.push("sections: " + JSON.stringify(bar.sections || null));
+      if (!bar.draw) return;
+      var shapes = {};
+      (bar.sections || []).forEach(function (count, section) {
+        for (var item = 0; item < Math.min(count, 60); item++) {
+          var shape = section + " " + outline(bar.draw(section, item), 0);
+          shapes[shape] = (shapes[shape] || 0) + 1;
+        }
+      });
+      Object.keys(shapes).slice(0, 12).forEach(function (shape) {
+        lines.push(shapes[shape] + "x section " + shape.slice(0, 400));
+      });
+    });
+    return lines.join("\n");
+  }
+
+  function copyDetails() {
+    attempt("copying details", function () {
+      common.clipboard.setString(details());
+      toast("Details copied", "CopyIcon");
+    });
+  }
+
   function statusText(found, runs) {
     if (!found) return "Not found on this Discord version";
     return runs ? "Working" : "Ready, not used yet";
@@ -1589,6 +1769,7 @@
       h(Row, { label: "DM list", subLabel: statusText(status.dmList, seen.dmList) }),
       h(Row, { label: "Unread DM bubbles", subLabel: statusText(status.bubbles, seen.bubbles) }),
       h(Row, { label: "Server channel list", subLabel: statusText(status.channelList, seen.channelList) }),
+      h(Row, { label: "Server list", subLabel: statusText(status.folderData, seen.folderData) }),
       h(Row, { label: "Server bar", subLabel: statusText(status.serverBar, seen.serverBar) }),
       h(Row, { label: "Folder menu", subLabel: statusText(status.folderMenu, seen.folderMenu) }),
       h(Row, { label: "Message search", subLabel: statusText(status.search, seen.search) }),
@@ -1598,7 +1779,12 @@
       h(Row, { label: "Hiding Kettu", subLabel: statusText(status.settingsList, seen.settingsList) }),
       h(Row, { label: "Appearance switch", subLabel: statusText(status.appearance, storage.appearanceSeen) }),
       h(Row, { label: "PIN box", subLabel: statusText(pinParts(), true) }),
-      h(Row, { label: "Plugin version", subLabel: VERSION })
+      h(Row, { label: "Plugin version", subLabel: VERSION }),
+      h(Row, {
+        label: "Copy troubleshooting details",
+        subLabel: "Paste them in a message if something does not hide. No names, chats or ids are included.",
+        onPress: copyDetails,
+      })
     );
 
     function page() {
