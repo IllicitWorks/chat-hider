@@ -10,15 +10,17 @@
    * as "return <file>", so a comment or blank line above it breaks loading.
    */
 
-  var VERSION = "1.1";
+  var VERSION = "1.3";
   var metro = vendetta.metro;
   var common = metro.common;
   var storage = vendetta.plugin.storage;
   var logger = vendetta.logger;
 
   var hidden = new Set(); // channel ids, loaded from storage
-  var allowed = new Set(); // new chats you unhid or started yourself
-  var newSince = 0; // chats created after this time are hidden; 0 means off
+  var newSince = 0; // when "Hide new and reopened chats" was turned on; 0 = off
+  var known = new Set(); // DMs that may show up while that switch is on
+  var caught = new Set(); // DMs that turned up since, from someone else
+  var oldRule = false; // settings from version 1.1 that still need converting
   var revealed = false; // true while hidden chats are temporarily shown
   var unlocked = false; // true after the PIN was entered, until you re-hide
   var stores = {};
@@ -27,7 +29,7 @@
   var bypass = false; // true while the plugin itself reads a full list
   var lastLists = {}; // keeps filtered arrays identical between calls
   var status = {}; // what was found on this Discord version
-  var seen = { dmList: 0, channelList: 0, menu: 0 }; // how often each hook ran
+  var seen = { dmList: 0, bubbles: 0, channelList: 0, search: 0, menu: 0 }; // how often each hook ran
   var viewChannel; // Discord's "can see this channel" permission bit
 
   // ---------------------------------------------------------------- helpers
@@ -81,10 +83,21 @@
 
   // ------------------------------------------------------ what counts as hidden
 
-  // Discord ids contain their creation time, so a chat's age needs no lookup.
-  function isNewChat(id) {
-    if (!newSince || allowed.has(id)) return false;
+  // Discord ids contain their creation time, so no lookup is needed.
+  function isAfterSwitch(id) {
     return Number(id) / 4194304 + 1420070400000 > newSince;
+  }
+
+  // Is this DM new, or was it closed and has come back? A DM that is merely
+  // unknown but silent is left alone: Discord may just have loaded it late.
+  function isUninvited(id) {
+    if (!newSince || known.has(id)) return false;
+    if (caught.has(id) || isAfterSwitch(id)) return true;
+    if (oldRule) return false;
+    var channel = getChannel(id);
+    if (channel && isAfterSwitch(channel.lastMessageId)) return true;
+    var reads = stores.readState;
+    return !!reads && typeof reads.lastMessageId === "function" && isAfterSwitch(reads.lastMessageId(id));
   }
 
   function isDm(channel) {
@@ -93,7 +106,7 @@
 
   // Marked = belongs to the hidden chats, whether or not they are shown now.
   function isMarked(id) {
-    return !!id && (hidden.has(id) || (isNewChat(id) && isDm(getChannel(id))));
+    return !!id && (hidden.has(id) || (!!newSince && isDm(getChannel(id)) && isUninvited(id)));
   }
 
   function isHidden(id) {
@@ -102,12 +115,19 @@
 
   // Every DM Discord knows about, without this plugin's own filtering.
   function allDmIds() {
-    var store = stores.channel;
-    if (!store) return [];
+    var ids = [];
     bypass = true;
     try {
-      if (typeof store.getMutablePrivateChannels === "function") return Object.keys(store.getMutablePrivateChannels());
-      return store.getSortedPrivateChannels().map(idOf);
+      var store = stores.channel;
+      if (store && typeof store.getMutablePrivateChannels === "function") {
+        ids = Object.keys(store.getMutablePrivateChannels());
+      } else if (store && typeof store.getSortedPrivateChannels === "function") {
+        ids = store.getSortedPrivateChannels().map(idOf);
+      }
+      if (stores.dmSort && typeof stores.dmSort.getPrivateChannelIds === "function") {
+        ids = ids.concat(stores.dmSort.getPrivateChannelIds());
+      }
+      return Array.from(new Set(ids));
     } finally {
       bypass = false;
     }
@@ -156,7 +176,7 @@
         var inner = filterList(slot + "." + i, item);
         if (inner !== item) changed = true;
         out.push(inner);
-      } else if (hidden.has(idOf(item)) || isNewChat(idOf(item))) {
+      } else if (hidden.has(idOf(item)) || isUninvited(idOf(item))) {
         changed = true;
       } else {
         out.push(item);
@@ -169,22 +189,22 @@
     return out;
   }
 
-  function hookList(store, method) {
+  function hookList(store, method, counter) {
     return patchAfter(store, method, function (args, ret) {
-      seen.dmList++;
+      seen[counter]++;
       return filterList(method, ret);
     });
   }
 
   function patchDmList() {
-    var ids = hookList(stores.dmSort, "getPrivateChannelIds");
-    var sorted = hookList(stores.dmSort, "getSortedChannels");
+    var ids = hookList(stores.dmSort, "getPrivateChannelIds", "dmList");
+    var sorted = hookList(stores.dmSort, "getSortedChannels", "dmList");
     // Only a fallback: some versions could build the list from here instead.
-    var fallback = !ids && !sorted && hookList(stores.channel, "getSortedPrivateChannels");
+    var fallback = !ids && !sorted && hookList(stores.channel, "getSortedPrivateChannels", "dmList");
     status.dmList = ids || sorted || fallback;
 
     // Unread DM bubbles next to the server list.
-    hookList(stores.dmUnread, "getUnreadPrivateChannelIds");
+    status.bubbles = hookList(stores.dmUnread, "getUnreadPrivateChannelIds", "bubbles");
   }
 
   // ------------------------------------------------- server channel list hook
@@ -223,6 +243,125 @@
     });
   }
 
+  // --------------------------------------------------------- message search
+
+  // Discord's servers do the searching, so this drops unwanted messages from
+  // the answer before the app sees it. It cannot change anyone else's search.
+
+  function getMe() {
+    var me = stores.user && stores.user.getCurrentUser && stores.user.getCurrentUser();
+    return me && me.id ? me : undefined;
+  }
+
+  function isAboutMe(message, me) {
+    function isMe(user) {
+      return !!user && user.id === me.id;
+    }
+    if (isMe(message.author) || (message.mentions || []).some(isMe)) return true;
+    if (message.referenced_message && isMe(message.referenced_message.author)) return true;
+    if (!me.username || !message.content) return false;
+    // The username as a word of its own, so "sam" does not match "same".
+    var name = me.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp("(^|[^a-z0-9_.])" + name + "(?![a-z0-9_])", "i").test(message.content);
+  }
+
+  function isInHiddenChat(message) {
+    if (revealed) return false;
+    var channel = getChannel(message.channel_id);
+    return isMarked(message.channel_id) || (!!channel && hidden.has(channel.parent_id));
+  }
+
+  // Everyone a search is limited to with "from:" or "mentions:".
+  function askedFor(query, field) {
+    if (typeof query === "string") {
+      return (query.match(new RegExp("(^|[?&])" + field + "=[0-9]+", "g")) || []).map(function (part) {
+        return part.split("=")[1];
+      });
+    }
+    return [].concat((query && query[field]) || []).map(String);
+  }
+
+  function isOnlyAboutMe(query, me) {
+    return ["author_id", "mentions"].some(function (field) {
+      var people = askedFor(query, field);
+      return (
+        people.length > 0 &&
+        people.every(function (id) {
+          return id === me.id;
+        })
+      );
+    });
+  }
+
+  function filterResults(results, query) {
+    if (!results || !Array.isArray(results.messages)) return results;
+    var me = storage.hideMySearch ? getMe() : undefined;
+    if (me && isOnlyAboutMe(query, me)) {
+      return Object.assign({}, results, {
+        messages: [],
+        channels: [],
+        threads: [],
+        members: [],
+        cursor: {},
+        total_results: 0,
+      });
+    }
+
+    var kept = results.messages.filter(function (group) {
+      return ![].concat(group).some(function (message) {
+        return !!message && ((!!me && isAboutMe(message, me)) || isInHiddenChat(message));
+      });
+    });
+    var removed = results.messages.length - kept.length;
+    if (!removed) return results;
+    var out = Object.assign({}, results, { messages: kept });
+    if (typeof out.total_results === "number") {
+      out.total_results = Math.max(kept.length, out.total_results - removed);
+    }
+    return out;
+  }
+
+  function filterSearch(response, request) {
+    var body = response && response.body;
+    if (!body || (!storage.hideMySearch && (revealed || (!hidden.size && !newSince)))) return response;
+
+    var out;
+    if (body.tabs) {
+      // The Friends/Messages tab and newer server search: one result per tab.
+      var asked = (request.body && request.body.tabs) || {};
+      var tabs = {};
+      Object.keys(body.tabs).forEach(function (name) {
+        tabs[name] = filterResults(body.tabs[name], asked[name]);
+      });
+      out = Object.assign({}, body, { tabs: tabs });
+    } else {
+      out = filterResults(body, request.query || request.url);
+    }
+    return Object.assign({}, response, { body: out });
+  }
+
+  function patchSearch() {
+    var module = metro.findByProps("HTTP", "get", "post") || metro.findByProps("getAPIBaseURL", "get", "post");
+    var http = module && (module.HTTP || module);
+    var hooked = ["get", "post"].map(function (method) {
+      return patchAfter(http, method, function (args, ret) {
+        var request = typeof args[0] === "string" ? { url: args[0] } : args[0];
+        var url = request && request.url;
+        if (typeof url !== "string" || !/\/messages\/search(\/tabs)?(\?|$)/.test(url)) return ret;
+        if (!ret || typeof ret.then !== "function") return ret;
+        seen.search++;
+        return ret.then(function (response) {
+          return (
+            attempt("filtering search results", function () {
+              return filterSearch(response, request);
+            }) || response
+          );
+        });
+      });
+    });
+    status.search = hooked[0] && hooked[1];
+  }
+
   // ---------------------------------------------------------- hide / unhide
 
   // Makes Discord rebuild the lists that contain the given chats.
@@ -255,17 +394,17 @@
 
   function save() {
     storage.hidden = Array.from(hidden);
-    storage.allowed = Array.from(allowed);
+    storage[oldRule ? "allowed" : "known"] = Array.from(known);
   }
 
   function setHidden(id, hide) {
     if (!id) return;
     if (hide) {
       hidden.add(id);
-      allowed.delete(id);
     } else {
       hidden.delete(id);
-      if (isNewChat(id)) allowed.add(id);
+      caught.delete(id);
+      if (newSince) known.add(id);
     }
     save();
     refresh([id]);
@@ -293,29 +432,43 @@
     return !!storage.pin || storage.autoRehide !== false;
   }
 
-  // -------------------------------------------------------------- new chats
+  // ------------------------------------------------- new and reopened chats
 
+  // While on, only the DMs that were open at that moment may show up. New ones
+  // and closed ones that come back stay hidden until you unhide them.
   function setHideNew(on) {
     if (on) {
       newSince = Date.now();
-      allowed.clear();
-      storage.newSince = newSince;
+      known = new Set(allDmIds());
     } else {
       // What was hidden so far stays hidden, only later chats show up again.
       markedIds().forEach(function (id) {
         hidden.add(id);
       });
       newSince = 0;
-      storage.newSince = 0;
+      known.clear();
     }
+    caught.clear();
+    storage.newSince = newSince;
     save();
     refresh([]);
   }
 
+  // Version 1.1 only knew new chats, not which ones were open. Keep hiding what
+  // it hid, then start over with a list of the DMs that are open now.
+  function upgrade() {
+    if (!oldRule || !allDmIds().length) return;
+    setHideNew(false);
+    oldRule = false;
+    delete storage.allowed;
+    setHideNew(true);
+  }
+
   // A chat you start yourself should not vanish. Opening one goes through these
   // actions first, so remember who it is for and let that chat through.
-  function watchOwnChats() {
-    var started = {};
+  function watchChats() {
+    var started = {}; // people you just opened a chat with, and when
+    var arrived = {}; // chats that just turned up, and when
 
     function keyOf(people) {
       return []
@@ -344,23 +497,54 @@
       }
     );
 
-    function onCreate(event) {
-      attempt("checking a new chat", function () {
-        var channel = event && event.channel;
-        if (!newSince || !isDm(channel)) return;
-        var key = keyOf(channel.recipients || channel.rawRecipients);
-        var fresh = Date.now() - (started[key] || 0) < 60000;
-        delete started[key];
-        if (!fresh || !isNewChat(channel.id)) return notify();
-        allowed.add(channel.id);
-        save();
-        refresh([]);
+    function letIn(id) {
+      caught.delete(id);
+      known.add(id);
+      save();
+      refresh([]);
+    }
+
+    function listen(type, callback) {
+      function handler(event) {
+        attempt("handling " + type, function () {
+          callback(event || {});
+        });
+      }
+      common.FluxDispatcher.subscribe(type, handler);
+      cleanups.push(function () {
+        common.FluxDispatcher.unsubscribe(type, handler);
       });
     }
-    common.FluxDispatcher.subscribe("CHANNEL_CREATE", onCreate);
-    cleanups.push(function () {
-      common.FluxDispatcher.unsubscribe("CHANNEL_CREATE", onCreate);
+
+    // Sent for a brand-new DM and for a closed one that comes back.
+    listen("CHANNEL_CREATE", function (event) {
+      var channel = event.channel;
+      if (!newSince || !isDm(channel) || known.has(channel.id)) return;
+      var key = keyOf(channel.recipients || channel.rawRecipients);
+      var mine = Date.now() - (started[key] || 0) < 60000;
+      delete started[key];
+      if (stores.selected && stores.selected.getChannelId() === channel.id) mine = true;
+      if (mine) return letIn(channel.id);
+      arrived[channel.id] = Date.now();
+      caught.add(channel.id);
+      refresh([]);
     });
+
+    // Discord jumps straight into a chat you start, so a chat that is opened the
+    // instant it turns up is yours too.
+    listen("CHANNEL_SELECT", function (event) {
+      var id = event.channelId;
+      if (id && caught.has(id) && Date.now() - (arrived[id] || 0) < 1000) letIn(id);
+    });
+
+    // Closing a DM means it has to stay away from then on.
+    listen("CHANNEL_DELETE", function (event) {
+      var id = event.channel && event.channel.id;
+      caught.delete(id);
+      if (newSince && known.delete(id)) save();
+    });
+
+    listen("CONNECTION_OPEN", upgrade);
   }
 
   // -------------------------------------------------------------------- PIN
@@ -594,6 +778,17 @@
       else setHidden(id, true);
     });
 
+    register("hidenewchats", "Turn hiding of new and reopened chats on or off", function () {
+      if (!newSince) {
+        setHideNew(true);
+        return toast("New and reopened chats will stay hidden", "EyeSlashIcon");
+      }
+      requirePin(function () {
+        setHideNew(false);
+        toast("New and reopened chats will show up again", "EyeIcon");
+      });
+    });
+
     register("hiddenchats", "Show or re-hide all your hidden chats", function () {
       if (!revealed) return showHidden();
       setRevealed(false);
@@ -700,6 +895,8 @@
     var channel = getChannel(id);
     if (!channel) return { name: "Chat " + id, kind: "Not loaded yet" };
 
+    var origin = hidden.has(id) || !isUninvited(id) ? "" : isAfterSwitch(id) ? "New " : "Reopened ";
+
     if (channel.guild_id) {
       var guild = stores.guild && stores.guild.getGuild(channel.guild_id);
       return { name: channel.name || id, kind: guild ? guild.name : "Server channel" };
@@ -714,7 +911,7 @@
       .join(", ");
     return {
       name: channel.name || people || "Chat " + id,
-      kind: (isNewChat(id) ? "New " : "") + (channel.type === 3 ? "Group DM" : "Direct message"),
+      kind: origin + (channel.type === 3 ? "Group DM" : origin ? "direct message" : "Direct message"),
     };
   }
 
@@ -748,7 +945,9 @@
       RowGroup,
       { title: "Status" },
       h(Row, { label: "DM list", subLabel: statusText(status.dmList, seen.dmList) }),
+      h(Row, { label: "Unread DM bubbles", subLabel: statusText(status.bubbles, seen.bubbles) }),
       h(Row, { label: "Server channel list", subLabel: statusText(status.channelList, seen.channelList) }),
+      h(Row, { label: "Message search", subLabel: statusText(status.search, seen.search) }),
       h(Row, { label: "Long-press menu", subLabel: statusText(status.menu, seen.menu) }),
       h(Row, { label: "Slash commands", subLabel: statusText(status.commands, true) }),
       h(Row, { label: "PIN box", subLabel: statusText(pinParts(), true) }),
@@ -812,8 +1011,8 @@
           onValueChange: setRevealed,
         }),
         h(SwitchRow, {
-          label: "Hide new chats",
-          subLabel: "DMs and group DMs created from now on stay hidden until you unhide them. Chats you start yourself still show.",
+          label: "Hide new and reopened chats",
+          subLabel: "Only DMs you have open right now can show up. New ones, and closed ones that come back, stay hidden until you unhide them. Same as /hidenewchats.",
           value: !!newSince,
           onValueChange: setHideNew,
         }),
@@ -826,6 +1025,19 @@
           disabled: !!storage.pin,
           onValueChange: function (value) {
             storage.autoRehide = value;
+            update();
+          },
+        })
+      ),
+      h(
+        RowGroup,
+        { title: "Search" },
+        h(SwitchRow, {
+          label: "Hide me from message search",
+          subLabel: "Searching on this phone leaves out messages you sent, replies and mentions of you, and messages with your username in them.",
+          value: !!storage.hideMySearch,
+          onValueChange: function (value) {
+            storage.hideMySearch = value;
             update();
           },
         })
@@ -850,13 +1062,19 @@
 
   function onLoad() {
     hidden = new Set(Array.isArray(storage.hidden) ? Array.from(storage.hidden) : []);
-    allowed = new Set(Array.isArray(storage.allowed) ? Array.from(storage.allowed) : []);
     newSince = storage.newSince || 0;
+    oldRule = !!newSince && !Array.isArray(storage.known);
+    var saved = oldRule ? storage.allowed : storage.known;
+    known = new Set(Array.isArray(saved) ? Array.from(saved) : []);
 
     stores = {
       channel: findStore("ChannelStore"),
       dmSort: findStore("PrivateChannelSortStore"),
-      dmUnread: findStore("PrivateChannelReadStateStore"),
+      dmUnread:
+        findStore("PrivateChannelReadStateStore") ||
+        attempt("finding the DM bubbles", function () {
+          return metro.findByProps("getUnreadPrivateChannelIds");
+        }),
       permission: findStore("PermissionStore"),
       readState: findStore("ReadStateStore"),
       selected: findStore("SelectedChannelStore"),
@@ -871,7 +1089,9 @@
     attempt("DM list", patchDmList);
     attempt("channel list", patchChannelList);
     attempt("badges", patchBadges);
-    attempt("new chats", watchOwnChats);
+    attempt("message search", patchSearch);
+    attempt("new chats", watchChats);
+    attempt("converting old settings", upgrade);
     attempt("commands", addCommands);
     attempt("long-press menu", patchMenu);
 
