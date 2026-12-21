@@ -10,7 +10,7 @@
    * as "return <file>", so a comment or blank line above it breaks loading.
    */
 
-  var VERSION = "1.4";
+  var VERSION = "1.4.1";
   var metro = vendetta.metro;
   var common = metro.common;
   var storage = vendetta.plugin.storage;
@@ -47,6 +47,21 @@
       logger.error("Chat Hider: " + label + " failed", e);
       return undefined;
     }
+  }
+
+  // Kettu starts plugins a moment before it puts its own tools on window.bunny,
+  // so anything that needs them has to wait for that.
+  function whenKettuIsReady(callback) {
+    var timer;
+    var tries = 0;
+    function check() {
+      if (typeof window !== "undefined" && window.bunny) return attempt("setup after Kettu", callback);
+      if (tries++ < 600) timer = setTimeout(check, 100);
+    }
+    cleanups.push(function () {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+    check();
   }
 
   function findStore(name) {
@@ -941,9 +956,9 @@
 
   function setKettuHidden(hide) {
     // Never hide it without a working way back.
-    if (hide && !(status.appearance && status.settingsList)) {
-      return toast("Hiding Kettu is not possible on this Discord version", "LockIcon");
-    }
+    if (hide && status.settingsList === undefined) return toast("Kettu is still starting. Try again in a moment", "LockIcon");
+    if (hide && !status.settingsList) return toast("Could not reach Kettu's settings list, so nothing was hidden", "LockIcon");
+    if (hide && !status.appearance) return toast("Could not add the Appearance switch, so nothing was hidden", "LockIcon");
     kettuHidden = hide;
     storage.hideKettu = hide;
     notify();
@@ -982,21 +997,36 @@
     }
     guardRows();
 
+    function removeHeadings(list) {
+      seen.settingsList++;
+      guardRows();
+      if (!kettuHidden || !Array.isArray(list)) return;
+      for (var i = list.length - 1; i >= 0; i--) {
+        var name = list[i] && list[i].label;
+        if (typeof name === "string" && list[i].title === name && sections[name]) list.splice(i, 1);
+      }
+    }
+
     // Kettu adds its sections right after Discord builds the list. This runs
     // after Kettu, and takes the headings out again.
-    status.settingsList = patchAfter(metro.findByProps("createList"), "createList", function (args, ret) {
+    var viaList = patchAfter(metro.findByProps("createList"), "createList", function (args, ret) {
       attempt("cleaning the settings list", function () {
-        seen.settingsList++;
-        guardRows();
-        var list = args[0] && args[0].sections;
-        if (!kettuHidden || !Array.isArray(list)) return;
-        for (var i = list.length - 1; i >= 0; i--) {
-          var name = list[i] && list[i].label;
-          if (typeof name === "string" && list[i].title === name && sections[name]) list.splice(i, 1);
-        }
+        removeHeadings(args[0] && args[0].sections);
       });
       return ret;
     });
+    // Where Discord has no createList, Kettu edits the settings page itself.
+    status.settingsList =
+      viaList ||
+      patchAfter(metro.findByName("SettingsOverviewScreen", false), "default", function (args, ret) {
+        attempt("cleaning the settings page", function () {
+          var holder = vendetta.utils.findInReactTree(ret, function (node) {
+            return !!node && !!node.props && Array.isArray(node.props.sections);
+          });
+          removeHeadings(holder && holder.props.sections);
+        });
+        return ret;
+      });
   }
 
   function KettuSwitch() {
@@ -1121,7 +1151,7 @@
 
     var loader = typeof window !== "undefined" ? window.bunny : undefined;
     var byPath = attempt("finding the menu by path", function () {
-      return loader.metro.findByFilePath("modules/channel/native/ChannelLongPressActionSheet.tsx", false);
+      return loader && loader.metro.findByFilePath("modules/channel/native/ChannelLongPressActionSheet.tsx", false);
     });
     return byPath && typeof byPath.default === "function" ? byPath : undefined;
   }
@@ -1479,10 +1509,14 @@
     attempt("commands", addCommands);
     attempt("long-press menu", patchMenu);
 
-    attempt("settings list", patchSettingsList);
     attempt("Appearance page", patchAppearance);
-    // If an update broke the way back, Kettu stays visible.
-    kettuHidden = !!storage.hideKettu && !!status.appearance && !!status.settingsList;
+    whenKettuIsReady(function () {
+      if (!status.menu) attempt("long-press menu", patchMenu);
+      attempt("settings list", patchSettingsList);
+      // If an update broke the way back, Kettu stays visible.
+      kettuHidden = !!storage.hideKettu && !!status.appearance && !!status.settingsList;
+      notify();
+    });
 
     attempt("background watcher", function () {
       var subscription = common.ReactNative.AppState.addEventListener("change", function (state) {
