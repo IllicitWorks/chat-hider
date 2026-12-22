@@ -10,7 +10,7 @@
    * as "return <file>", so a comment or blank line above it breaks loading.
    */
 
-  var VERSION = "1.6";
+  var VERSION = "1.7";
   var metro = vendetta.metro;
   var common = metro.common;
   var storage = vendetta.plugin.storage;
@@ -35,8 +35,14 @@
   var bypass = false; // true while the plugin itself reads a full list
   var lastLists = {}; // keeps filtered arrays identical between calls
   var status = {}; // what was found on this Discord version
-  var seen = { dmList: 0, bubbles: 0, channelList: 0, search: 0, suggestions: 0, menu: 0, settingsList: 0, appearance: 0, serverBar: 0, folderMenu: 0, folderData: 0, rowsHidden: 0 }; // how often each hook ran
+  var seen = { dmList: 0, bubbles: 0, channelList: 0, search: 0, suggestions: 0, menu: 0, settingsList: 0, appearance: 0, serverBar: 0, folderMenu: 0, folderData: 0, rowsHidden: 0, totals: 0, pings: 0, mentionLists: 0 }; // how often each hook ran
   var viewChannel; // Discord's "can see this channel" permission bit
+  var running = false; // between onLoad and onUnload
+  var muteTimer; // waits a moment before muting, so quick changes go out together
+  var muteBusy = false; // a mute request is on its way
+  var muteAgain = false; // something changed while it was
+  var muteFailed = false; // the last request did not go through
+  var sent = {}; // chat id -> what was just sent, until Discord confirms it
 
   // ---------------------------------------------------------------- helpers
 
@@ -176,6 +182,22 @@
     return !revealed && isMarked(id);
   }
 
+  // Like isMarked, but a server channel also counts when its category is
+  // hidden, and a thread when its channel or that channel's category is.
+  function isMarkedChat(id) {
+    if (isMarked(id)) return true;
+    if (!hidden.size) return false;
+    var channel = getChannel(id);
+    if (!channel || !channel.guild_id || !channel.parent_id) return false;
+    if (hidden.has(channel.parent_id)) return true;
+    var parent = getChannel(channel.parent_id);
+    return !!(parent && parent.parent_id && hidden.has(parent.parent_id));
+  }
+
+  function isHiddenChat(id) {
+    return !revealed && isMarkedChat(id);
+  }
+
   // Every DM Discord knows about, without this plugin's own filtering.
   function allDmIds() {
     var ids = [];
@@ -287,13 +309,14 @@
 
   // ----------------------------------------------------------- unread badges
 
+  // The chat that is open right now keeps its real state, otherwise Discord
+  // would not mark it as read while you are looking at it.
+  function shouldMask(id) {
+    if (!isHiddenChat(id)) return false;
+    return !(stores.selected && stores.selected.getChannelId() === id);
+  }
+
   function patchBadges() {
-    // The chat that is open right now keeps its real state, otherwise Discord
-    // would not mark it as read while you are looking at it.
-    function shouldMask(id) {
-      if (!isHidden(id)) return false;
-      return !(stores.selected && stores.selected.getChannelId() === id);
-    }
     [
       ["getMentionCount", 0],
       ["getUnreadCount", 0],
@@ -304,6 +327,201 @@
         return shouldMask(args[0]) ? entry[1] : ret;
       });
     });
+    // What Discord asks when it adds up a server's channels.
+    patchAfter(stores.readState, "getGuildChannelUnreadState", function (args, ret) {
+      var channel = args[0];
+      if (!channel || !shouldMask(channel.id)) return ret;
+      return Object.assign({}, ret, { mentionCount: 0, unread: false, isMentionLowImportance: false });
+    });
+  }
+
+  // The numbers on the Home button, on server icons and on the app icon come
+  // from a store that keeps running totals. Discord rebuilds those totals with
+  // the hooks above (see recount), and these hooks take out anything hidden
+  // that is still in them.
+  function patchTotals() {
+    var store = stores.guildRead;
+    if (!store) return;
+
+    function active() {
+      return !revealed && (!nothingToHide() || hiddenFolders.size > 0);
+    }
+
+    // What hidden chats add to one server's numbers ("null" means the DMs).
+    function hiddenPart(states, key, servers) {
+      var part = { high: 0, low: 0 };
+      var state = states[key];
+      if (!state) return part;
+      if (servers.has(key)) {
+        return { high: state.highImportanceMentionCount || 0, low: state.lowImportanceMentionCount || 0 };
+      }
+      var counts = state.mentionCounts || {};
+      Object.keys(counts).forEach(function (id) {
+        var entry = counts[id];
+        if (!entry || !shouldMask(id)) return;
+        var count = typeof entry === "number" ? entry : entry.count || 0;
+        if (entry.isMentionLowImportance) part.low += count;
+        else part.high += count;
+      });
+      return part;
+    }
+
+    function states() {
+      return (typeof store.getMutableGuildStates === "function" && store.getMutableGuildStates()) || {};
+    }
+
+    function keyOf(guildId) {
+      return guildId === undefined || guildId === null ? "null" : String(guildId);
+    }
+
+    function lower(ret, by) {
+      return typeof ret === "number" && by > 0 ? Math.max(0, ret - by) : ret;
+    }
+
+    var hooks = [
+      patchAfter(store, "getMentionCount", function (args, ret) {
+        if (!active()) return ret;
+        seen.totals++;
+        var part = hiddenPart(states(), keyOf(args[0]), serversInHiddenFolders());
+        return lower(ret, part.high + part.low);
+      }),
+      patchAfter(store, "getTotalMentionCount", function (args, ret) {
+        if (!active()) return ret;
+        seen.totals++;
+        var all = states();
+        var servers = serversInHiddenFolders();
+        var drop = 0;
+        Object.keys(all).forEach(function (key) {
+          if (args[0] === true && key === "null") return; // Discord left the DMs out
+          drop += hiddenPart(all, key, servers).high;
+        });
+        return lower(ret, drop);
+      }),
+      patchAfter(store, "getPrivateChannelMentionCount", function (args, ret) {
+        if (!active()) return ret;
+        seen.totals++;
+        return lower(ret, hiddenPart(states(), "null", new Set()).high);
+      }),
+      patchAfter(store, "getMentionCountForPrivateChannel", function (args, ret) {
+        return shouldMask(args[0]) ? 0 : ret;
+      }),
+      patchAfter(store, "getHighImportanceMentionCountForChannel", function (args, ret) {
+        return shouldMask(args[1]) ? 0 : ret;
+      }),
+    ];
+    status.totals = hooks[0] || hooks[1];
+  }
+
+  // Makes Discord add everything up again with the hooks in place. This is an
+  // action Discord itself sends when notification settings change.
+  function recount() {
+    if (stores.guildRead) {
+      attempt("recounting badges", function () {
+        var result = common.FluxDispatcher.dispatch({ type: "RECOMPUTE_READ_STATES" });
+        if (result && typeof result.catch === "function") {
+          result.catch(function (e) {
+            logger.error("Chat Hider: recounting badges failed", e);
+          });
+        }
+      });
+    }
+    [stores.guildRead, stores.mentions, stores.inbox].forEach(function (store) {
+      if (store && typeof store.emitChange === "function") {
+        attempt("refreshing counts", function () {
+          store.emitChange();
+        });
+      }
+    });
+  }
+
+  // Discord asks its notification settings whether a message may ping you.
+  // Hidden chats answer like a muted chat set to "Nothing", also while they
+  // are shown, so not even an @ in them makes a sound or a banner.
+  function patchPings() {
+    var store = stores.guildSettings;
+    function quiet(channel) {
+      if (!channel || !channel.id || !isMarkedChat(channel.id)) return false;
+      seen.pings++;
+      return true;
+    }
+    var noMessages = patchAfter(store, "allowNoMessages", function (args, ret) {
+      return ret || quiet(args[0]);
+    });
+    patchAfter(store, "allowAllMessages", function (args, ret) {
+      return ret && !quiet(args[0]);
+    });
+    var muted = patchAfter(store, "isGuildOrCategoryOrChannelMuted", function (args, ret) {
+      return ret || quiet(getChannel(args[1]));
+    });
+    status.pings = noMessages || muted;
+  }
+
+  // The Mentions and Notifications tabs list messages that pinged you.
+  function channelOfItem(item) {
+    if (!item || typeof item !== "object") return undefined;
+    var message = item.message || item;
+    return message.channel_id || message.channelId || item.channel_id || item.channelId;
+  }
+
+  function dropHiddenMessages(slot, list) {
+    if (!Array.isArray(list) || !list.length || revealed) return list;
+    if (nothingToHide() && !hiddenFolders.size) return list;
+    seen.mentionLists++;
+    var servers = serversInHiddenFolders();
+    var kept = list.filter(function (item) {
+      var id = channelOfItem(item);
+      if (!id) return true;
+      if (isHiddenChat(id)) return false;
+      var channel = getChannel(id);
+      return !(channel && servers.has(channel.guild_id));
+    });
+    if (kept.length === list.length) return list;
+    if (lastLists[slot] && sameItems(lastLists[slot], kept)) return lastLists[slot];
+    lastLists[slot] = kept;
+    return kept;
+  }
+
+  function patchMentionLists() {
+    var mentions = stores.mentions;
+    var found = false;
+    ["getMentions", "getSettingsFilteredMentions"].forEach(function (method) {
+      if (
+        patchAfter(mentions, method, function (args, ret) {
+          return dropHiddenMessages("mentions." + method, ret);
+        })
+      ) {
+        found = true;
+      }
+    });
+    patchAfter(mentions, "getMentionCountForChannel", function (args, ret) {
+      return isHiddenChat(args[0]) ? 0 : ret;
+    });
+
+    // The Notifications tab reads a getter, so this one is wrapped by hand.
+    var inbox = stores.inbox;
+    var proto = inbox && Object.getPrototypeOf(inbox);
+    var described;
+    while (proto && !described) {
+      described = Object.getOwnPropertyDescriptor(proto, "items");
+      proto = Object.getPrototypeOf(proto);
+    }
+    if (inbox && described && typeof described.get === "function" && !Object.prototype.hasOwnProperty.call(inbox, "items")) {
+      var read = described.get;
+      Object.defineProperty(inbox, "items", {
+        configurable: true,
+        get: function () {
+          var list = read.call(this);
+          return attempt("filtering notifications", function () {
+            return dropHiddenMessages("inbox", list);
+          }) || list;
+        },
+      });
+      cleanups.push(function () {
+        delete inbox.items;
+      });
+      found = true;
+    }
+    status.mentionLists = found;
   }
 
   // Everyone you hid: accounts, and the other person in each hidden DM.
@@ -514,7 +732,205 @@
     }
 
     if (hiddenFolders.size) refreshBar();
+    recount();
+    scheduleMuteSync(2000);
     notify();
+  }
+
+  // ------------------------------------------------ muting hidden chats in Discord
+
+  // Push notifications come from Discord's servers, so while the app is closed
+  // only a real mute keeps them away. Each chat's old setting is kept and put
+  // back when it is unhidden or the switch is turned off. Chats you had muted
+  // forever yourself are left alone.
+
+  function muteOn() {
+    return storage.muteInDiscord !== false;
+  }
+
+  function restApi() {
+    var module = metro.findByProps("HTTP", "get", "post") || metro.findByProps("getAPIBaseURL", "get", "post");
+    if (!module) return undefined;
+    if (module.HTTP && typeof module.HTTP.patch === "function") return module.HTTP;
+    return typeof module.patch === "function" ? module : undefined;
+  }
+
+  // null for a DM, the server id for a server channel, undefined if unknown.
+  function guildKeyOf(id) {
+    var channel = getChannel(id);
+    if (channel) {
+      if (isDm(channel)) return null;
+      return channel.guild_id ? String(channel.guild_id) : undefined;
+    }
+    return partners[id] ? null : undefined; // a hidden DM that is closed right now
+  }
+
+  function overrideOf(guild, id) {
+    if (sent[id] && Date.now() - sent[id].at < 60000) return sent[id].settings; // not confirmed yet
+    var store = stores.guildSettings;
+    var all = store && typeof store.getChannelOverrides === "function" ? store.getChannelOverrides(guild) : undefined;
+    return (all && all[id]) || {};
+  }
+
+  // Muted until turned back on, and for server channels also set to "Nothing".
+  function isSilenced(guild, setting) {
+    var forGood = !!setting.muted && (!setting.mute_config || !setting.mute_config.end_time);
+    return forGood && (guild === null || setting.message_notifications === 2);
+  }
+
+  function silence(guild) {
+    var setting = { muted: true, mute_config: null };
+    if (guild !== null) setting.message_notifications = 2;
+    return setting;
+  }
+
+  function scheduleMuteSync(delay) {
+    if (!running) return;
+    if (muteTimer !== undefined) clearTimeout(muteTimer);
+    muteTimer = setTimeout(function () {
+      attempt("muting hidden chats", syncMutes);
+    }, delay);
+  }
+
+  function syncMutes() {
+    if (!running || !status.mute) return;
+    if (muteBusy) {
+      muteAgain = true;
+      return;
+    }
+    if (!stores.user || !stores.user.getCurrentUser || !stores.user.getCurrentUser()) return scheduleMuteSync(10000);
+
+    var records = Object.assign({}, storage.mutedByMe);
+    var wanted = {};
+    if (muteOn()) {
+      markedIds().forEach(function (id) {
+        var guild = guildKeyOf(id);
+        if (guild !== undefined) wanted[id] = guild;
+      });
+    }
+
+    var jobs = {}; // "@me" or a server id -> list of changes
+    function change(guild, id, setting, previous) {
+      var key = guild === null ? "@me" : guild;
+      (jobs[key] = jobs[key] || []).push({ id: id, setting: setting, previous: previous });
+    }
+
+    Object.keys(wanted).forEach(function (id) {
+      var guild = wanted[id];
+      var now = overrideOf(guild, id);
+      if (records[id]) {
+        // Muted before, but not any more: mute it again.
+        if (!isSilenced(guild, now)) change(guild, id, silence(guild), records[id]);
+        return;
+      }
+      if (isSilenced(guild, now)) return; // you muted it yourself, so it stays yours
+      var before = { muted: !!now.muted, mute_config: now.mute_config || null };
+      if (guild !== null) {
+        before.message_notifications = typeof now.message_notifications === "number" ? now.message_notifications : 3;
+      }
+      records[id] = { guild: guild, before: before };
+      change(guild, id, silence(guild), undefined);
+    });
+
+    Object.keys(records).forEach(function (id) {
+      if (Object.prototype.hasOwnProperty.call(wanted, id)) return;
+      var record = records[id];
+      delete records[id];
+      // Only put it back if it is still muted the way this plugin muted it.
+      if (isSilenced(record.guild, overrideOf(record.guild, id))) change(record.guild, id, record.before, record);
+    });
+
+    // Saved first, so a request cut off by closing the app can still be undone.
+    storage.mutedByMe = records;
+    var keys = Object.keys(jobs);
+    if (!keys.length) return notify();
+
+    var api = restApi();
+    muteBusy = true;
+    var requests = [];
+    var guildBody = {};
+    var guildChanges = [];
+    keys.forEach(function (key) {
+      var overrides = {};
+      jobs[key].forEach(function (item) {
+        overrides[item.id] = item.setting;
+      });
+      if (key === "@me") {
+        requests.push(send(api, { url: "/users/@me/guilds/@me/settings", body: { channel_overrides: overrides } }, jobs[key]));
+      } else {
+        guildBody[key] = { channel_overrides: overrides };
+        guildChanges = guildChanges.concat(jobs[key]);
+      }
+    });
+    if (guildChanges.length) {
+      requests.push(send(api, { url: "/users/@me/guilds/settings", body: { guilds: guildBody } }, guildChanges));
+    }
+    Promise.all(requests).then(function (results) {
+      muteBusy = false;
+      muteFailed = results.indexOf(false) !== -1;
+      if (muteAgain) {
+        muteAgain = false;
+        scheduleMuteSync(500);
+      }
+      notify();
+    });
+  }
+
+  // Resolves to true or false, never rejects. A failed change is undone in the
+  // saved list, so the next try (at the next change or app start) repeats it.
+  function send(api, request, changes) {
+    function undo(error) {
+      logger.error("Chat Hider: muting in Discord failed", error);
+      var records = Object.assign({}, storage.mutedByMe);
+      changes.forEach(function (item) {
+        if (item.previous) records[item.id] = item.previous;
+        else delete records[item.id];
+      });
+      storage.mutedByMe = records;
+      return false;
+    }
+    var pending;
+    try {
+      pending = Promise.resolve(api.patch(request));
+    } catch (e) {
+      return Promise.resolve(undo(e));
+    }
+    return pending.then(function (response) {
+      if (response && (response.ok === false || response.status >= 400)) return undo(new Error("status " + response.status));
+      var at = Date.now();
+      changes.forEach(function (item) {
+        sent[item.id] = { at: at, settings: item.setting };
+      });
+      return true;
+    }, undo);
+  }
+
+  function watchMutes() {
+    status.mute = !!restApi() && !!stores.guildSettings;
+    if (!status.mute) return;
+    // Settings arrive again each time Discord connects.
+    function handler() {
+      scheduleMuteSync(3000);
+    }
+    common.FluxDispatcher.subscribe("CONNECTION_OPEN", handler);
+    cleanups.push(function () {
+      common.FluxDispatcher.unsubscribe("CONNECTION_OPEN", handler);
+    });
+  }
+
+  function setMuteInDiscord(on) {
+    storage.muteInDiscord = on;
+    scheduleMuteSync(0);
+    toast(on ? "Hidden chats will be muted in Discord" : "Putting back the old mute settings", on ? "EyeSlashIcon" : "EyeIcon");
+    notify();
+  }
+
+  function muteStatus() {
+    if (!status.mute) return "Not found on this Discord version";
+    if (!muteOn()) return "Off";
+    if (muteFailed) return "Last try failed. Tries again at the next change or app start";
+    var count = Object.keys(storage.mutedByMe || {}).length;
+    return count ? "Working, " + count + (count === 1 ? " chat muted" : " chats muted") : "Ready, not used yet";
   }
 
   function save() {
@@ -1766,6 +2182,7 @@
     });
     lines.push("found " + JSON.stringify(status));
     lines.push("used " + JSON.stringify(seen));
+    lines.push("muting in Discord: " + muteStatus());
     lines.push("folders: " + allFolders().length + ", hidden " + hiddenFolders.size + ", showing hidden: " + revealed);
     attempt("describing the server bar", function () {
       lines.push("top level: " + allNodes().length + ", without hidden: " + withoutHidden(allNodes()).length);
@@ -1830,6 +2247,10 @@
       h(Row, { label: "Hiding Kettu", subLabel: statusText(status.settingsList, seen.settingsList) }),
       h(Row, { label: "Appearance switch", subLabel: statusText(status.appearance, storage.appearanceSeen) }),
       h(Row, { label: "PIN box", subLabel: statusText(pinParts(), true) }),
+      h(Row, { label: "Badge totals", subLabel: statusText(status.totals, seen.totals) }),
+      h(Row, { label: "Pings in the app", subLabel: statusText(status.pings, seen.pings) }),
+      h(Row, { label: "Mentions lists", subLabel: statusText(status.mentionLists, seen.mentionLists) }),
+      h(Row, { label: "Muting in Discord", subLabel: muteStatus() }),
       h(Row, { label: "Plugin version", subLabel: VERSION }),
       h(Row, {
         label: "Copy troubleshooting details",
@@ -1967,6 +2388,17 @@
       ),
       h(
         RowGroup,
+        { title: "Notifications" },
+        h(SwitchRow, {
+          label: "Mute hidden chats in Discord",
+          subLabel:
+            "Hidden chats never ping you and leave every badge number. This also mutes them on your Discord account (on every device, and set to Nothing for server channels), so they stay quiet while the app is closed too. Unhiding a chat puts its old setting back.",
+          value: muteOn(),
+          onValueChange: setMuteInDiscord,
+        })
+      ),
+      h(
+        RowGroup,
         { title: "Search" },
         h(SwitchRow, {
           label: "Hide me from message search",
@@ -2029,6 +2461,7 @@
   // -------------------------------------------------------------- lifecycle
 
   function onLoad() {
+    running = true;
     hidden = new Set(Array.isArray(storage.hidden) ? Array.from(storage.hidden) : []);
     newSince = storage.newSince || 0;
     closedAt = storage.closedAt || 0;
@@ -2055,6 +2488,10 @@
       user: findStore("UserStore"),
       relationship: findStore("RelationshipStore"),
       sortedGuild: findStore("SortedGuildStore"),
+      guildRead: findStore("GuildReadStateStore"),
+      guildSettings: findStore("UserGuildSettingsStore"),
+      mentions: findStore("RecentMentionsStore"),
+      inbox: findStore("NotificationCenterItemsStore"),
     };
     viewChannel = attempt("reading permissions", function () {
       return common.constants.Permissions.VIEW_CHANNEL;
@@ -2064,6 +2501,10 @@
     attempt("DM list", patchDmList);
     attempt("channel list", patchChannelList);
     attempt("badges", patchBadges);
+    attempt("badge totals", patchTotals);
+    attempt("pings", patchPings);
+    attempt("mention lists", patchMentionLists);
+    attempt("muting in Discord", watchMutes);
     attempt("message search", patchSearch);
     attempt("search suggestions", patchSuggestions);
     attempt("new chats", watchChats);
@@ -2099,9 +2540,13 @@
     });
 
     refresh(Array.from(hidden));
+    scheduleMuteSync(8000);
   }
 
   function onUnload() {
+    // Mutes stay as they are: Kettu also stops plugins to update them.
+    running = false;
+    if (muteTimer !== undefined) clearTimeout(muteTimer);
     kettuHidden = false;
     cleanups.forEach(function (undo) {
       attempt("cleanup", undo);

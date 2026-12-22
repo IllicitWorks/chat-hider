@@ -1,13 +1,13 @@
 {
   "name": "Chat Hider",
-  "description": "Hide chats, server folders, new and reopened DMs, ignored accounts, yourself and hidden people in search, and Kettu's own settings, behind an optional PIN. Commands: /hidechat, /hiddenchats, /hidenewchats, /showkettu.",
+  "description": "Hide chats, server folders, new and reopened DMs, ignored accounts, yourself and hidden people in search, and Kettu's own settings, behind an optional PIN. Hidden chats don't ping you or add to badge numbers. Commands: /hidechat, /hiddenchats, /hidenewchats, /showkettu.",
   "authors": [
     {
       "name": "Claude"
     }
   ],
   "main": "index.js",
-  "hash": "7745528ce361125e73fe42873ad566ff8474f818a1badcc41f76d621b3f53def",
+  "hash": "8f4c461bc2ce7fdbc41e44e01351c0cdac81cfb7eb99e3c6d82ba11729aad6a0",
   "vendetta": {
     "icon": "EyeSlashIcon"
   }
