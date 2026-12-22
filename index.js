@@ -10,7 +10,7 @@
    * as "return <file>", so a comment or blank line above it breaks loading.
    */
 
-  var VERSION = "1.7";
+  var VERSION = "1.7.1";
   var metro = vendetta.metro;
   var common = metro.common;
   var storage = vendetta.plugin.storage;
@@ -2060,7 +2060,8 @@
           var tree = Original(props);
           attempt("adding the menu row", function () {
             var channel = props.channel || getChannel(props.channelId);
-            if (channel) addRow(tree, channel);
+            // DMs and group DMs get no row: hide them with /hidechat or the settings.
+            if (channel && !isDm(channel)) addRow(tree, channel);
           });
           return tree;
         });
@@ -2321,7 +2322,7 @@
     if (!count) {
       rows = h(Row, {
         label: "Nothing hidden yet",
-        subLabel: "Long-press a chat and choose Hide Chat, or send /hidechat inside it.",
+        subLabel: "Send /hidechat inside a chat, or long-press a server channel and choose Hide Chat.",
       });
     }
 
